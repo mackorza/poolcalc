@@ -16,8 +16,7 @@ export function useTournamentSSE({ tournamentId, onEvent }: UseTournamentSSEOpti
   }, [onEvent])
 
   useEffect(() => {
-    const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
-    const eventSource = new EventSource(`${basePath}/api/sse/${tournamentId}`)
+    const eventSource = new EventSource(`/api/sse/${tournamentId}`)
 
     eventSource.onmessage = (event) => {
       const data = JSON.parse(event.data)

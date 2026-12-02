@@ -104,8 +104,7 @@ export default function TournamentView({ tournament: initialTournament, teams: i
 
   // Function to refetch all data via API
   const refetchData = useCallback(async () => {
-    const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
-    const response = await fetch(`${basePath}/api/tournament/${tournament.id}`)
+    const response = await fetch(`/api/tournament/${tournament.id}`)
     if (!response.ok) return
     const data = await response.json()
     if (data.tournament) setTournament(data.tournament)

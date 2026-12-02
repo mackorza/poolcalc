@@ -1,11 +1,10 @@
 /**
  * Site-wide SEO constants and helpers for PoolCalc.
- * Hosted at futronix.co.za/poolcalc (basePath).
+ * Hosted at poolcalc.futronix.co.za (was futronix.co.za/poolcalc until 2026-12-03; that path 301s here).
  */
 
-// NOTE: Hardcoded host. BASE_PATH is the single source of truth for the subpath.
-export const SITE_URL = "https://futronix.co.za"
-export const BASE_PATH = "/poolcalc"
+// NOTE: Hardcoded host.
+export const SITE_URL = "https://poolcalc.futronix.co.za"
 
 export const SITE_NAME = "PoolCalc"
 export const SITE_TAGLINE = "Pool Tournament Management with Real-Time Leaderboards"
@@ -32,10 +31,10 @@ export const GA4_ID = process.env.NEXT_PUBLIC_GA4_ID || ""
 
 export function absoluteUrl(path: string = "/"): string {
   const normalized = path.startsWith("/") ? path : `/${path}`
-  return `${SITE_URL}${BASE_PATH}${normalized === "/" ? "/" : normalized}`
+  return `${SITE_URL}${normalized === "/" ? "/" : normalized}`
 }
 
 export function canonicalPath(path: string = "/"): string {
   const normalized = path.startsWith("/") ? path : `/${path}`
-  return `${BASE_PATH}${normalized === "/" ? "/" : normalized}`
+  return normalized
 }

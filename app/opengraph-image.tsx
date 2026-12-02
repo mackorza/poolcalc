@@ -24,7 +24,7 @@ export default function Image() {
         }}
       >
         <div style={{ fontSize: 32, fontWeight: 500, color: "#5eead4", marginBottom: 16 }}>
-          futronix.co.za/poolcalc
+          poolcalc.futronix.co.za
         </div>
         <div style={{ fontSize: 148, fontWeight: 800, lineHeight: 1.05, marginBottom: 24 }}>
           {SITE_NAME}

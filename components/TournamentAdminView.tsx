@@ -32,8 +32,7 @@ export default function TournamentAdminView({ tournament: initialTournament, tea
 
   // Function to refetch all data via API
   const refetchData = useCallback(async () => {
-    const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
-    const response = await fetch(`${basePath}/api/tournament/${tournament.id}`)
+    const response = await fetch(`/api/tournament/${tournament.id}`)
     if (!response.ok) return
     const data = await response.json()
     if (data.tournament) setTournament(data.tournament)
@@ -144,7 +143,7 @@ export default function TournamentAdminView({ tournament: initialTournament, tea
               <button
                 type="button"
                 onClick={() => {
-                  const url = `${window.location.origin}${process.env.NEXT_PUBLIC_BASE_PATH || ''}/tournament/${tournament.id}`
+                  const url = `${window.location.origin}/tournament/${tournament.id}`
                   const message = `Check Out This Tournament Tonight: ${tournament.venue_name}\n${url}`
                   window.open(`https://wa.me/?text=${encodeURIComponent(message)}`, '_blank')
                 }}
