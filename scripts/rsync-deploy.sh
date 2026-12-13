@@ -1,164 +1,123 @@
 #!/bin/bash
-
-#############################################
-# PoolCalc - Rsync Deployment Script
-# Server: srv1280063.hstgr.cloud (72.61.195.195)
-# Domain: futronix.co.za
-# Port: 3006
-# Database: PostgreSQL (Drizzle ORM)
-#############################################
+# ==============================================================================
+# PoolCalc — deploy to the Axxess VPS (praxcil-vps, 156.155.250.193)
+#
+#   ./scripts/rsync-deploy.sh           release: bump, commit, tag, push, deploy
+#   ./scripts/rsync-deploy.sh --check   pre-flight only, changes nothing
+#
+# The app moved off the Hostinger VPS in December 2026. This script does the
+# release bookkeeping (version, commit, tag, push) and then hands the server
+# side to the shared release tool in the PRAXCIL-VPS workspace, which:
+#
+#   builds the new release beside the live one  ->  checks the schema against
+#   a throwaway database  ->  dumps the production database  ->  migrates
+#   (drizzle-kit migrate)  ->  builds  ->  swaps the
+#   /var/www/futronix-poolcalc symlink  ->  restarts PM2  ->  health-checks, and swaps
+#   straight back if the check fails.
+#
+# A failed push ABORTS the deploy — divergent branches get fixed before
+# anything reaches production.
+# ==============================================================================
 
 set -e
+cd "$(dirname "$0")/.."
 
-# Colors
+SSH_HOST="praxcil-vps"            # ~/.ssh/config alias, used by the release tool
+SERVER_IP="156.155.250.193"
+DOMAIN="poolcalc.futronix.co.za"
+APP_NAME="PoolCalc"
+APP_PORT=3006
+PM2_NAME="poolcalc"
+DB_NAME="poolcalc"
+APP_KEY="futronix-poolcalc"      # directory under /var/www; differs from the domain
+DEPLOY_TOOL="${PRAXCIL_VPS_TOOLS:-$HOME/Projects/PRAXCIL-VPS}/scripts/deploy-next-app.sh"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-# Configuration
-VPS_IP="72.61.195.195"
-VPS_USER="appsvc"
-SSH_KEY="~/.ssh/srv1280063.hstgr.cloud"
-VPS_APP_DIR="/var/www/futronix.co.za"
-DOMAIN="futronix.co.za"
-APP_PORT=3006
-PM2_NAME="poolcalc"
+echo -e "${BLUE}================================================${NC}"
+echo -e "${BLUE}  Deploying ${APP_NAME} to ${DOMAIN}${NC}"
+echo -e "${BLUE}================================================${NC}\n"
 
-# SSH/SCP commands
-SSH_CMD="ssh -i ${SSH_KEY} ${VPS_USER}@${VPS_IP}"
-
-echo -e "${BLUE}=====================================${NC}"
-echo -e "${BLUE}PoolCalc - Rsync Deployment${NC}"
-echo -e "${BLUE}Server: srv1280063.hstgr.cloud${NC}"
-echo -e "${BLUE}IP: ${VPS_IP}${NC}"
-echo -e "${BLUE}Domain: ${DOMAIN}${NC}"
-echo -e "${BLUE}Port: ${APP_PORT}${NC}"
-echo -e "${BLUE}=====================================${NC}"
-
-# Check SSH key
-if [ ! -f ~/.ssh/srv1280063.hstgr.cloud ]; then
-    echo -e "${RED}Error: SSH key not found at ~/.ssh/srv1280063.hstgr.cloud${NC}"
+# ----------------------------------------------------------- [1/4] Pre-flight
+echo -e "${YELLOW}[1/4] Pre-flight...${NC}"
+if [ ! -x "${DEPLOY_TOOL}" ]; then
+    echo -e "${RED}Release tool not found: ${DEPLOY_TOOL}${NC}"
+    echo -e "${RED}Set PRAXCIL_VPS_TOOLS to the PRAXCIL-VPS workspace.${NC}"
     exit 1
 fi
-
-# Step 1: Test SSH connection
-echo -e "\n${YELLOW}[1/7] Testing SSH connection...${NC}"
-if ! ${SSH_CMD} "echo 'Connected'" 2>/dev/null; then
-    echo -e "${RED}Error: Cannot connect to VPS${NC}"
+if ! ssh -o BatchMode=yes -o ConnectTimeout=15 "${SSH_HOST}" true < /dev/null > /dev/null 2>&1; then
+    echo -e "${RED}Cannot reach ${SSH_HOST}. Check ~/.ssh/config and the network.${NC}"
     exit 1
 fi
-echo -e "${GREEN}✓ SSH connection successful${NC}"
+# The domain must actually point at the server being deployed to — otherwise
+# the release lands on a copy nobody is being served from.
+RESOLVED=$(getent ahostsv4 "${DOMAIN}" | awk 'NR==1{print $1}')
+if [ "${RESOLVED}" != "${SERVER_IP}" ]; then
+    echo -e "${RED}${DOMAIN} resolves to '${RESOLVED:-nothing}', not ${SERVER_IP}.${NC}"
+    echo -e "${RED}The live site is on a different server — not deploying.${NC}"
+    exit 1
+fi
+echo -e "${GREEN}      Tool present, ${SSH_HOST} reachable, ${DOMAIN} -> ${SERVER_IP}${NC}\n"
 
-# Step 2: Bump version
-echo -e "\n${YELLOW}[2/7] Bumping version...${NC}"
+if [ "$1" == "--check" ]; then
+    echo -e "${GREEN}Pre-flight passed. Nothing was changed.${NC}"
+    exit 0
+fi
+
+# ------------------------------------------------------------ [2/4] Version
+# Format MAJOR.YYMM.PATCH — patch resets to 01 when the year-month rolls over.
+echo -e "${YELLOW}[2/4] Bumping version...${NC}"
 CURRENT_VERSION=$(node -p "require('./package.json').version")
-echo -e "Current version: ${BLUE}v${CURRENT_VERSION}${NC}"
+IFS='.' read -r MAJOR YYMM PATCH <<< "$CURRENT_VERSION"
+NOW_YYMM=$(date +"%y%m")
 
-# Parse and bump version (format: MAJOR.YYMM.PATCH)
-IFS='.' read -r -a VERSION_PARTS <<< "$CURRENT_VERSION"
-MAJOR="${VERSION_PARTS[0]}"
-CURRENT_YYMM="${VERSION_PARTS[1]}"
-PATCH="${VERSION_PARTS[2]}"
-NEW_YYMM=$(date +"%y%m")
-
-if [ "$CURRENT_YYMM" == "$NEW_YYMM" ]; then
-    NEW_PATCH=$((10#${PATCH} + 1))
-    NEW_PATCH=$(printf "%02d" $NEW_PATCH)
+if [ "$YYMM" == "$NOW_YYMM" ]; then
+    NEW_PATCH=$(printf "%02d" $((10#$PATCH + 1)))
 else
+    YYMM=$NOW_YYMM
     NEW_PATCH="01"
 fi
+NEW_VERSION="${MAJOR}.${YYMM}.${NEW_PATCH}"
 
-NEW_VERSION="${MAJOR}.${NEW_YYMM}.${NEW_PATCH}"
 sed -i "s/\"version\": \".*\"/\"version\": \"${NEW_VERSION}\"/" package.json
-echo -e "New version: ${GREEN}v${NEW_VERSION}${NC}"
+echo -e "${GREEN}      ${CURRENT_VERSION} -> ${NEW_VERSION}${NC}\n"
 
-# Update service worker cache version
-if [ -f public/sw.js ]; then
-    sed -i "s/const CACHE_VERSION = .*/const CACHE_VERSION = 'v${NEW_VERSION}';/" public/sw.js
-    echo -e "${GREEN}✓ Service worker cache version updated${NC}"
-fi
-echo -e "${GREEN}✓ Version bumped${NC}"
-
-# Step 3: Git commit, tag, and push
-echo -e "\n${YELLOW}[3/7] Committing, tagging, and pushing...${NC}"
+# --------------------------------------------------------- [3/4] Git commit
+echo -e "${YELLOW}[3/4] Committing and pushing...${NC}"
 git add .
 git commit -m "$(cat <<EOF
 Release v${NEW_VERSION}
 
 Deploy to ${DOMAIN}
 EOF
-)" || echo -e "${YELLOW}No changes to commit${NC}"
-git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
-echo -e "${GREEN}✓ Tagged v${NEW_VERSION}${NC}"
+)" || echo "      (nothing to commit)"
+
+git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}" 2>/dev/null || true
+
 if ! git push origin main --tags; then
-    echo -e "${RED}Error: Git push failed. Resolve divergent branches before deploying.${NC}"
+    echo -e "${RED}      Push failed. Resolve divergent branches before deploying.${NC}"
     exit 1
 fi
-echo -e "${GREEN}✓ Pushed to GitHub with tags${NC}"
+echo -e "${GREEN}      Pushed v${NEW_VERSION}${NC}\n"
 
-# Step 4: Rsync to VPS
-echo -e "\n${YELLOW}[4/7] Syncing files to VPS...${NC}"
-rsync -avz \
-    --exclude 'node_modules' \
-    --exclude '.git' \
-    --exclude '.next' \
-    --exclude '.env' \
-    --exclude '.env.local' \
-    --exclude '.env.production' \
-    --exclude '.claude' \
-    --exclude '/uploads' \
-    --exclude 'public/uploads' \
-    --exclude '/documents' \
-    --exclude '/backups' \
-    --exclude 'drizzle/meta' \
-    -e "ssh -i ~/.ssh/srv1280063.hstgr.cloud" \
-    ./ ${VPS_USER}@${VPS_IP}:${VPS_APP_DIR}/
-echo -e "${GREEN}✓ Files synced (uploads/documents preserved)${NC}"
+# ------------------------------------------------------------ [4/4] Release
+# Uploaded files and .env
+# live in /var/www/.shared/futronix-poolcalc on the server and are linked into every
+# release, so they survive a deploy.
+echo -e "${YELLOW}[4/4] Building and switching the release on ${SSH_HOST}...${NC}"
+APP_KEY="${APP_KEY}" "${DEPLOY_TOOL}" "${PM2_NAME}" "${DOMAIN}" "${APP_PORT}" "${DB_NAME}" "$(pwd)"
 
-# Step 5: Install dependencies and push schema
-echo -e "\n${YELLOW}[5/7] Installing dependencies and pushing schema...${NC}"
-${SSH_CMD} "cd ${VPS_APP_DIR} && npm install && source .env.local 2>/dev/null; DATABASE_URL=\${DATABASE_URL} npx drizzle-kit push --force"
-echo -e "${GREEN}✓ Dependencies installed & schema pushed${NC}"
+echo -e "\n${GREEN}================================================${NC}"
+echo -e "${GREEN}  Deployed v${NEW_VERSION} to https://${DOMAIN}${NC}"
+echo -e "${GREEN}================================================${NC}\n"
 
-# Step 6: Build
-echo -e "\n${YELLOW}[6/7] Building application...${NC}"
-${SSH_CMD} "cd ${VPS_APP_DIR} && npm run build"
-echo -e "${GREEN}✓ Build complete${NC}"
-
-# Step 7: Restart PM2
-echo -e "\n${YELLOW}[7/7] Restarting PM2...${NC}"
-
-# Check if PM2 process exists, if not create it
-PM2_EXISTS=$(${SSH_CMD} "pm2 describe ${PM2_NAME} 2>/dev/null" && echo "yes" || echo "no")
-if [ "$PM2_EXISTS" == "no" ]; then
-    echo -e "${YELLOW}Creating new PM2 process...${NC}"
-    ${SSH_CMD} "cd ${VPS_APP_DIR} && PORT=${APP_PORT} pm2 start npm --name ${PM2_NAME} -- start"
-else
-    ${SSH_CMD} "cd ${VPS_APP_DIR} && PORT=${APP_PORT} pm2 restart ${PM2_NAME}"
-fi
-${SSH_CMD} "pm2 save"
-echo -e "${GREEN}✓ PM2 restarted${NC}"
-
-# Health check
-echo -e "\n${YELLOW}Running health check...${NC}"
-sleep 5
-HEALTH=$(${SSH_CMD} "curl -s http://localhost:${APP_PORT}" 2>/dev/null || echo "failed")
-if [[ "$HEALTH" == *"html"* ]] || [[ "$HEALTH" == *"<!DOCTYPE"* ]]; then
-    echo -e "${GREEN}✓ Health check passed${NC}"
-else
-    echo -e "${YELLOW}⚠ Health: ${HEALTH}${NC}"
-    echo -e "${YELLOW}  Check logs: ${SSH_CMD} 'pm2 logs ${PM2_NAME} --lines 50'${NC}"
-fi
-
-echo -e "\n${GREEN}=====================================${NC}"
-echo -e "${GREEN}✓ Deployment Complete!${NC}"
-echo -e "${GREEN}=====================================${NC}"
-echo -e "Version: ${GREEN}v${NEW_VERSION}${NC}"
-echo -e "URL: ${BLUE}https://${DOMAIN}${NC}"
-echo -e "\nCommands:"
-echo -e "  Logs:    ${SSH_CMD} 'pm2 logs ${PM2_NAME}'"
-echo -e "  Status:  ${SSH_CMD} 'pm2 status'"
-echo -e "  Restart: ${SSH_CMD} 'pm2 restart ${PM2_NAME}'"
-echo -e "  DB:      ${SSH_CMD} 'cd ${VPS_APP_DIR} && npx drizzle-kit studio'"
+echo "Commands:"
+echo "  Logs      ssh ${SSH_HOST} 'sudo -u appsvc -H pm2 logs ${PM2_NAME}'"
+echo "  Status    ssh ${SSH_HOST} 'sudo -u appsvc -H pm2 status'"
+echo "  Restart   ssh ${SSH_HOST} 'sudo -u appsvc -H pm2 restart ${PM2_NAME}'"
+echo "  Releases  ssh ${SSH_HOST} 'ls -l /var/www/${APP_KEY} /var/www/.releases/${APP_KEY}'"
+echo "  DB dumps  ssh ${SSH_HOST} 'ls -l /var/backups/predeploy'"
